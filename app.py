@@ -10,10 +10,18 @@ Run locally:  streamlit run app.py
 
 from __future__ import annotations
 
-from datetime import datetime
+import hmac
+import secrets as pysecrets
+import threading
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import streamlit as st
+
+try:                      # Streamlit always ships requests; the guard keeps that from ever being load-bearing.
+    import requests
+except Exception:         # pragma: no cover
+    requests = None
 
 # --------------------------------------------------------------------------
 # Page setup and look
@@ -87,6 +95,306 @@ div[data-testid="stSelectbox"] div[data-testid="stMarkdownContainer"] {
 </style>
 """
 st.markdown(CSS, unsafe_allow_html=True)
+
+# --------------------------------------------------------------------------
+# Privacy-light usage counts.
+#
+# Optional. With nothing in the app secrets the page behaves exactly as it
+# did before. Nothing below can raise, slow a calculation down or show an
+# error to a visitor: every write happens on a background thread inside a
+# try/except, and every read is only ever reached from the owner view.
+#
+# The only thing kept in a visitor's browser is one random number, so a
+# returning visitor can be recognised without knowing who they are.
+# --------------------------------------------------------------------------
+
+EVENTS_TABLE = "events"
+VISITOR_KEY = "rp_visitor"
+VISITOR_TTL = timedelta(days=400)
+OWNER_TZ = ZoneInfo("Africa/Cairo")
+OWNER_MODE = "owner" in st.query_params
+CATEGORY_NAMES = {
+    "hotel": "Hotel night",
+    "ticket": "Concert ticket",
+    "delivery": "Food delivery",
+    "air": "Airline ticket",
+    "custom": "Own percentage",
+}
+
+
+def _secret(name: str) -> str:
+    """One value from the [analytics] block of the app secrets, or ''."""
+    try:
+        value = st.secrets.get("analytics", {}).get(name, "")
+    except Exception:
+        return ""
+    return str(value).strip() if value else ""
+
+
+def _credentials(which: str):
+    """(url, key) for writing or reading, or None when it is not configured."""
+    url = _secret("supabase_url").rstrip("/")
+    key = _secret(which)
+    if not url or not key:
+        return None
+    return url, key
+
+
+def _headers(key: str) -> dict:
+    headers = {"apikey": key, "Content-Type": "application/json"}
+    if key.startswith("eyJ"):   # the older JWT keys are also sent as a bearer token
+        headers["Authorization"] = f"Bearer {key}"
+    return headers
+
+
+def _send(payload: dict) -> None:
+    pair = _credentials("supabase_key")
+    if pair is None or requests is None:
+        return
+    url, key = pair
+    try:
+        requests.post(
+            f"{url}/rest/v1/{EVENTS_TABLE}",
+            json=payload,
+            headers={**_headers(key), "Prefer": "return=minimal"},
+            timeout=6,
+        )
+    except Exception:
+        pass
+
+
+def track(event: str, category: str | None = None) -> None:
+    """Count one event in the background. Silent, and never in the way."""
+    try:
+        visitor = st.session_state.get("_rp_visitor")
+        if not visitor:
+            return
+        payload = {"event_type": event, "visitor_id": visitor}
+        if category:
+            payload["category"] = category
+        threading.Thread(target=_send, args=(payload,), daemon=True).start()
+    except Exception:
+        pass
+
+
+def _visitor():
+    """The random number this browser keeps, or None until it has answered."""
+    known = st.session_state.get("_rp_visitor")
+
+    # The storage element is mounted on every run, even once the id is known:
+    # that is what carries a queued write out to the browser.
+    store = None
+    try:
+        from streamlit_extras.local_storage_manager import local_storage_manager
+
+        store = local_storage_manager(key="rp_browser_store")
+    except Exception:
+        store = None
+
+    if known:
+        return known
+    try:
+        if store is None:
+            raise RuntimeError("no browser storage")
+        if not store.ready():
+            return None
+        stored = store.get(VISITOR_KEY)
+        if isinstance(stored, str) and len(stored) >= 12:
+            st.session_state["_rp_visitor"] = stored
+            return stored
+        if st.session_state.get("_rp_seeded"):
+            return None
+        new_id = pysecrets.token_hex(12)
+        st.session_state["_rp_visitor"] = new_id
+        st.session_state["_rp_seeded"] = True
+        store.set(VISITOR_KEY, new_id, expires_in=VISITOR_TTL)
+        st.rerun()              # lets the browser keep it before the page settles
+    except Exception:
+        # No browser store to lean on. Count the visit anyway, with an id that
+        # lasts only as long as this session, and keep it out of the visitor
+        # counts in the owner view.
+        fallback = st.session_state.get("_rp_visitor")
+        if not fallback:
+            fallback = "sess-" + pysecrets.token_hex(8)
+            st.session_state["_rp_visitor"] = fallback
+        return fallback
+
+
+def _used(category: str, price, rate=None) -> None:
+    """Count one calculation, once per distinct set of numbers in a session."""
+    try:
+        signature = f"{category}|{price}|{rate}"
+        seen = st.session_state.setdefault("_rp_uses", [])
+        if signature in seen:
+            return
+        seen.append(signature)
+        track("use", category)
+    except Exception:
+        pass
+
+
+if not OWNER_MODE and _visitor() and not st.session_state.get("_rp_viewed"):
+    st.session_state["_rp_viewed"] = True
+    track("view")
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _load_events(url: str, key: str, days: int = 400) -> list:
+    """Every counted event of the last 400 days. Only the owner view asks."""
+    if requests is None:
+        return []
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    rows: list = []
+    offset, page = 0, 1000
+    while offset < 50000:
+        response = requests.get(
+            f"{url}/rest/v1/{EVENTS_TABLE}",
+            params={
+                "select": "visitor_id,event_type,category,created_at",
+                "created_at": f"gte.{since}",
+                "order": "created_at.desc",
+                "limit": page,
+                "offset": offset,
+            },
+            headers=_headers(key),
+            timeout=15,
+        )
+        response.raise_for_status()
+        batch = response.json()
+        rows.extend(batch)
+        if len(batch) < page:
+            break
+        offset += page
+    return rows
+
+
+def _owner_view() -> None:
+    """Behind ?owner=1 and the passcode in the secrets. Nothing else uses it."""
+    st.markdown('<div class="rp-rule"></div>', unsafe_allow_html=True)
+    st.markdown("### Counts / الإحصائيات")
+
+    passcode = _secret("owner_passcode")
+    if not passcode:
+        st.info("Add owner_passcode to the [analytics] block of the secrets to open this view.")
+        return
+
+    entered = st.text_input("Passcode / كلمة السر", type="password", key="rp_owner_pass")
+    if not entered:
+        return
+    try:
+        allowed = hmac.compare_digest(entered, passcode)
+    except Exception:
+        allowed = entered == passcode
+    if not allowed:
+        st.warning("Wrong passcode.")
+        return
+
+    pair = _credentials("supabase_read_key")
+    if pair is None:
+        st.warning(
+            "Add supabase_read_key (the secret key) to the [analytics] block to read the numbers."
+        )
+        return
+    url, key = pair
+    try:
+        rows = _load_events(url, key)
+    except Exception as error:
+        st.error(f"Could not read the counts ({type(error).__name__}).")
+        return
+
+    now = datetime.now(OWNER_TZ)
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    week_from = midnight - timedelta(days=6)
+    month_from = midnight - timedelta(days=29)
+
+    views = {"today": 0, "week": 0, "month": 0}
+    uses_by_category: dict = {}
+    uses_by_visitor: dict = {}
+    first_seen: dict = {}
+    last_seen: dict = {}
+    unidentified = 0
+    for row in rows:
+        try:
+            stamp = datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
+            stamp = stamp.astimezone(OWNER_TZ)
+        except Exception:
+            continue
+        visitor = str(row.get("visitor_id") or "?")
+        if visitor.startswith("sess-"):      # a session with no browser id behind it
+            unidentified += 1
+            if row.get("event_type") == "view":
+                if stamp >= midnight:
+                    views["today"] += 1
+                if stamp >= week_from:
+                    views["week"] += 1
+                if stamp >= month_from:
+                    views["month"] += 1
+            continue
+        first_seen[visitor] = min(first_seen.get(visitor, stamp), stamp)
+        last_seen[visitor] = max(last_seen.get(visitor, stamp), stamp)
+        if row.get("event_type") == "view":
+            if stamp >= midnight:
+                views["today"] += 1
+            if stamp >= week_from:
+                views["week"] += 1
+            if stamp >= month_from:
+                views["month"] += 1
+        elif row.get("event_type") == "use":
+            category = str(row.get("category") or "unknown")
+            uses_by_category[category] = uses_by_category.get(category, 0) + 1
+            uses_by_visitor[visitor] = uses_by_visitor.get(visitor, 0) + 1
+
+    def came_back(days: int) -> int:
+        return sum(
+            1
+            for visitor, start in first_seen.items()
+            if last_seen[visitor] - start >= timedelta(days=days)
+        )
+
+    top = st.columns(3)
+    top[0].metric("Visits today", views["today"])
+    top[1].metric("Visits, last 7 days", views["week"])
+    top[2].metric("Visits, last 30 days", views["month"])
+
+    second = st.columns(3)
+    second[0].metric("Different visitors", len(first_seen))
+    second[1].metric("Back after 7 days", came_back(7))
+    second[2].metric("Back after 30 days", came_back(30))
+
+    if uses_by_category:
+        st.markdown("**Calculator uses by category**")
+        lines = ["| Category | Uses |", "| --- | --- |"]
+        for category, count in sorted(uses_by_category.items(), key=lambda kv: -kv[1]):
+            lines.append(f"| {CATEGORY_NAMES.get(category, category)} | {count} |")
+        st.markdown("\n".join(lines))
+    else:
+        st.caption("No calculation counted yet.")
+
+    if uses_by_visitor:
+        st.markdown("**How many times each visitor used it**")
+        lines = ["| Visitor (random number) | Uses | First seen | Last seen |", "| --- | --- | --- | --- |"]
+        for visitor, count in sorted(uses_by_visitor.items(), key=lambda kv: -kv[1])[:15]:
+            lines.append(
+                f"| `{visitor[:8]}…` | {count} | {first_seen[visitor]:%Y-%m-%d} | {last_seen[visitor]:%Y-%m-%d} |"
+            )
+        st.markdown("\n".join(lines))
+
+    st.caption(
+        f"{len(rows)} events in the last 400 days, read at {now:%Y-%m-%d %H:%M} Cairo time. "
+        "The 7-day and 30-day lines stay at 0 until the site has been running that long. "
+        "A visit is a page load, so a refresh counts again. "
+        + (
+            f"{unidentified} of those events had no browser id, so they are left out of the "
+            "visitor and return counts. If that number keeps growing, the browser storage is "
+            "not working: check that requirements.txt has streamlit-extras==1.6.0 and reboot the app."
+            if unidentified
+            else "Every event carried a browser id."
+        )
+    )
+    if st.button("Read again", key="rp_owner_refresh"):
+        _load_events.clear()
+        st.rerun()
+
 
 MARK = """
 <svg width="30" height="30" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -375,6 +683,7 @@ else:
 if result:
     headline, sub, total, lines, source, honest, share, params = result
     is_air = params["c"] == "air"
+    _used(params["c"], params["a"], params["b"])
     big, big_note = headline, sub
     total_html = "" if is_air else f'<div class="rp-total">Price plus fees: {money(total)}</div>'
 
@@ -429,6 +738,7 @@ with st.expander("Not one of these? Use your own percentage"):
     )
     if price and rate_pct:
         fee = price * rate_pct / 100
+        _used("custom", price, rate_pct)
         st.markdown(
             f"""
             <div class="rp-card">
@@ -459,7 +769,17 @@ st.markdown(
       <br><br>
       Every number here comes from a named public source, and every one of them is an average, a median or a
       published total. Your bill will be its own.
+      <br><br>
+      Anonymous counting only: page loads and calculations, no names, no emails, no IP addresses. One random
+      number is kept in your browser so a return visit is counted once.
     </div>
     """,
     unsafe_allow_html=True,
 )
+
+# --------------------------------------------------------------------------
+# The counts, for the owner only: add ?owner=1 to the address.
+# --------------------------------------------------------------------------
+
+if OWNER_MODE:
+    _owner_view()
